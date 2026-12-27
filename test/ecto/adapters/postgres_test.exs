@@ -2650,6 +2650,18 @@ defmodule Ecto.Adapters.PostgresTest do
            ]
   end
 
+  test "alter table without changes" do
+    assert execute_ddl({:alter, table(:posts), []}) == []
+  end
+
+  test "alter table with only a comment on table" do
+    assert execute_ddl({:alter, table(:posts, comment: "it's new"), []}) ==
+             [~s|COMMENT ON TABLE "posts" IS 'it''s new'|]
+
+    assert execute_ddl({:alter, table(:posts, comment: "new", prefix: "foo"), []}) ==
+             [~s|COMMENT ON TABLE "foo"."posts" IS 'new'|]
+  end
+
   test "alter table with comments on table and columns" do
     alter =
       {:alter, table(:posts, comment: "table comment"),

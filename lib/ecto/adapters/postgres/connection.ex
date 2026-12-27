@@ -1285,7 +1285,10 @@ if Code.ensure_loaded?(Postgrex) do
       ]
     end
 
-    def execute_ddl({:alter, %Table{}, []}), do: []
+    # ALTER TABLE without changes is invalid SQL, but the comment may still change
+    def execute_ddl({:alter, %Table{} = table, []}) do
+      comments_on("TABLE", quote_name(table.prefix, table.name), table.comment)
+    end
 
     def execute_ddl({:alter, %Table{} = table, changes}) do
       table_name = quote_name(table.prefix, table.name)
