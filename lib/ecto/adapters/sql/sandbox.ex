@@ -347,7 +347,7 @@ defmodule Ecto.Adapters.SQL.Sandbox do
       raise "should never be invoked"
     end
 
-    def disconnect(err, {conn_mod, state, _in_transaction?, _savepoint?}) do
+    def disconnect(err, {conn_mod, state, _depth}) do
       conn_mod.disconnect(err, state)
     end
 
@@ -355,29 +355,30 @@ defmodule Ecto.Adapters.SQL.Sandbox do
     def checkin(state), do: proxy(:checkin, state, [])
     def ping(state), do: proxy(:ping, state, [])
 
-    def handle_begin(opts, {conn_mod, state, in_transaction?, false}) do
-      savepoint? = Keyword.get(opts, :mode) == :savepoint
-      if in_transaction? and not savepoint? do
-        raise "should be savepoint mode"
+    # The state is {conn_mod, conn_state, depth}, where depth is the number of
+    # open transactions inside the sandbox. All of them are savepoints, as the
+    # sandbox itself runs inside the actual transaction.
+    def handle_begin(opts, {_conn_mod, _conn_state, depth} = state) do
+      if depth > 0 and Keyword.get(opts, :mode) != :savepoint do
+        raise ArgumentError,
+              "cannot begin a transaction inside another transaction without mode: :savepoint"
       end
-      opts = [mode: :savepoint] ++ opts
-      case conn_mod.handle_begin(opts, state) do
-        {:ok, value, state} ->
-          {:ok, value, {conn_mod, state, true, savepoint?}}
 
-        {kind, err, state} ->
-          {kind, err, {conn_mod, state, false, false}}
-      end
+      :handle_begin
+      |> proxy(state, [[mode: :savepoint] ++ opts])
+      |> put_depth_on_ok(depth + 1)
     end
 
-    def handle_commit(opts, {conn_mod, state, true, savepoint?}) do
-      opts = [mode: :savepoint] ++ opts
-      proxy(:handle_commit, {conn_mod, state, savepoint?, false}, [opts])
+    def handle_commit(opts, {_conn_mod, _conn_state, depth} = state) when depth > 0 do
+      :handle_commit
+      |> proxy(state, [[mode: :savepoint] ++ opts])
+      |> put_depth_on_ok(depth - 1)
     end
 
-    def handle_rollback(opts, {conn_mod, state, in_transaction?, savepoint?}) do
-      opts = [mode: :savepoint] ++ opts
-      proxy(:handle_rollback, {conn_mod, state, savepoint? and in_transaction?, false}, [opts])
+    def handle_rollback(opts, {_conn_mod, _conn_state, depth} = state) do
+      :handle_rollback
+      |> proxy(state, [[mode: :savepoint] ++ opts])
+      |> put_depth_on_ok(max(depth - 1, 0))
     end
 
     def handle_status(opts, state),
@@ -401,19 +402,28 @@ defmodule Ecto.Adapters.SQL.Sandbox do
     def handle_deallocate(query, cursor, opts, state),
       do: proxy(:handle_deallocate, state, [query, cursor, maybe_savepoint(opts, state)])
 
-    defp maybe_savepoint(opts, {_, _, in_transaction?, _savepoint?}) do
-      if not in_transaction? and Keyword.get(opts, :sandbox_subtransaction, true) do
+    defp maybe_savepoint(opts, {_, _, depth}) do
+      if depth == 0 and Keyword.get(opts, :sandbox_subtransaction, true) do
         [mode: :savepoint] ++ opts
       else
         opts
       end
     end
 
-    defp proxy(fun, {conn_mod, state, in_transaction?, savepoint?}, args) do
+    defp proxy(fun, {conn_mod, state, depth}, args) do
       result = apply(conn_mod, fun, args ++ [state])
       pos = :erlang.tuple_size(result)
-      :erlang.setelement(pos, result, {conn_mod, :erlang.element(pos, result), in_transaction?, savepoint?})
+      :erlang.setelement(pos, result, {conn_mod, :erlang.element(pos, result), depth})
     end
+
+    # On failures the depth is kept, because the transaction was not begun or
+    # concluded. For example, DBConnection rolls back after a failed commit.
+    defp put_depth_on_ok(result, depth) when elem(result, 0) == :ok do
+      pos = tuple_size(result) - 1
+      put_elem(result, pos, put_elem(elem(result, pos), 2, depth))
+    end
+
+    defp put_depth_on_ok(result, _depth), do: result
   end
 
   @doc """
@@ -659,7 +669,7 @@ defmodule Ecto.Adapters.SQL.Sandbox do
   defp post_checkout(conn_mod, conn_state, opts) do
     case conn_mod.handle_begin([mode: :transaction] ++ opts, conn_state) do
       {:ok, _, conn_state} ->
-        {:ok, Connection, {conn_mod, conn_state, false, false}}
+        {:ok, Connection, {conn_mod, conn_state, 0}}
 
       {:transaction, _conn_state} ->
         raise """
@@ -675,7 +685,7 @@ defmodule Ecto.Adapters.SQL.Sandbox do
     end
   end
 
-  defp pre_checkin(:checkin, Connection, {conn_mod, conn_state, _in_transaction?, _savepoint?}, opts) do
+  defp pre_checkin(:checkin, Connection, {conn_mod, conn_state, _depth}, opts) do
     case conn_mod.handle_rollback([mode: :transaction] ++ opts, conn_state) do
       {:ok, _, conn_state} ->
         {:ok, conn_mod, conn_state}
@@ -701,7 +711,7 @@ defmodule Ecto.Adapters.SQL.Sandbox do
     end
   end
 
-  defp pre_checkin(_, Connection, {conn_mod, conn_state, _in_transaction?, _savepoint?}, _opts) do
+  defp pre_checkin(_, Connection, {conn_mod, conn_state, _depth}, _opts) do
     {:ok, conn_mod, conn_state}
   end
 
